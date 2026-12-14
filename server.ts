@@ -12,11 +12,6 @@ const __dirname = path.dirname(__filename);
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
-function toFiniteNum(val: unknown, fallback: number): number {
-  const n = Number(val);
-  return Number.isFinite(n) ? n : fallback;
-}
-
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
@@ -209,20 +204,6 @@ app.post('/api/chat/stream', async (req, res) => {
   res.socket?.setNoDelay?.(true);
   res.flushHeaders?.();
 
-  let clientClosed = false;
-  req.on('close', () => {
-    clientClosed = true;
-  });
-
-  const safeWriteSse = (payload: Record<string, unknown>) => {
-    if (clientClosed || res.writableEnded || res.destroyed) return;
-    try {
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
-    } catch {
-      clientClosed = true;
-    }
-  };
-
   const history = getOrCreateUserChat(cleanUser, userRole, branch);
   const historyClean = history.map((m) => ({ role: m.role, content: m.content }));
   history.push({ role: 'user', content: cleanMsg, logs: [] });
@@ -234,7 +215,7 @@ app.post('/api/chat/stream', async (req, res) => {
     contextPrefix + cleanMsg,
     historyClean,
     (delta) => {
-      safeWriteSse({ type: 'delta', text: delta });
+      res.write(`data: ${JSON.stringify({ type: 'delta', text: delta })}\n\n`);
     },
   );
 
@@ -247,15 +228,15 @@ app.post('/api/chat/stream', async (req, res) => {
   });
   saveStore();
 
-  safeWriteSse({
-    type: 'done',
-    ok: !agentResult.error,
-    chatMessages: history,
-    toolUsed: agentResult.tool_logs.some((l) => 'tool' in l),
-  });
-  if (!res.writableEnded) {
-    res.end();
-  }
+  res.write(
+    `data: ${JSON.stringify({
+      type: 'done',
+      ok: !agentResult.error,
+      chatMessages: history,
+      toolUsed: agentResult.tool_logs.some((l) => 'tool' in l),
+    })}\n\n`,
+  );
+  res.end();
 });
 
 app.post('/api/chat/clear', (req, res) => {
@@ -313,14 +294,12 @@ app.post('/api/courses', (req, res) => {
     return;
   }
 
-  const safeFee = Math.max(0, toFiniteNum(fee_jod, 75));
-  const safeWeeks = Math.max(1, Math.round(toFiniteNum(duration_weeks, 6)));
   const existingCourse = store.courses.find((c) => c.code === cleanCode);
   if (existingCourse) {
     existingCourse.title = cleanTitle;
     existingCourse.level = String(level || 'مبتدئ');
-    existingCourse.fee_jod = safeFee;
-    existingCourse.duration_weeks = safeWeeks;
+    existingCourse.fee_jod = Number(fee_jod ?? 75);
+    existingCourse.duration_weeks = Number(duration_weeks ?? 6);
     existingCourse.track_name = String(track_name || 'قواعد البيانات والبيانات');
     existingCourse.certificate_type = 'شهادة إتمام معتمدة';
   } else {
@@ -329,14 +308,14 @@ app.post('/api/courses', (req, res) => {
       code: cleanCode,
       title: cleanTitle,
       level: String(level || 'مبتدئ'),
-      fee_jod: safeFee,
-      duration_weeks: safeWeeks,
+      fee_jod: Number(fee_jod ?? 75),
+      duration_weeks: Number(duration_weeks ?? 6),
       track_name: String(track_name || 'قواعد البيانات والبيانات'),
       certificate_type: 'شهادة إتمام معتمدة',
     });
   }
 
-  const seats = Math.max(1, Math.round(toFiniteNum(total_seats, 30)));
+  const seats = Math.max(1, Number(total_seats ?? 30));
   store.sections.push({
     section_id: store.nextIds.section++,
     course_code: cleanCode,
@@ -415,10 +394,6 @@ app.delete('/api/courses/:code', (req, res) => {
 // Admin Delete Section (removes parent course too if no sections remain)
 app.delete('/api/sections/:sectionId', (req, res) => {
   const secId = Number(req.params.sectionId);
-  if (!Number.isFinite(secId)) {
-    res.status(400).json({ ok: false, error: 'معرّف الشعبة غير صالح.' });
-    return;
-  }
   const sec = store.sections.find((s) => s.section_id === secId);
   if (!sec) {
     res.status(404).json({ ok: false, error: 'الشعبة غير موجودة.' });
@@ -460,12 +435,7 @@ app.put('/api/students/:code', (req, res) => {
   if (track_or_major !== undefined) student.track_or_major = String(track_or_major);
   if (course_goal !== undefined) student.course_goal = String(course_goal);
   if (payment_status !== undefined) student.payment_status = String(payment_status);
-  if (attendance_rate !== undefined) {
-    const parsedRate = Number(attendance_rate);
-    if (Number.isFinite(parsedRate)) {
-      student.attendance_rate = Math.min(100, Math.max(0, parsedRate));
-    }
-  }
+  if (attendance_rate !== undefined) student.attendance_rate = Number(attendance_rate);
   saveStore();
 
   res.json({ ok: true, message: 'تم تحديث بيانات المتدرب.' });
@@ -493,17 +463,6 @@ app.post('/api/approvals', (req, res) => {
     return;
   }
 
-  const alreadyEnrolled = store.enrollments.some(
-    (e) => e.student_code === cleanCode && e.section_id === secId,
-  );
-  if (alreadyEnrolled) {
-    res.status(400).json({
-      ok: false,
-      error: `المتدرب ${cleanCode} مسجل ومعتمد بالفعل في الشعبة #${secId}.`,
-    });
-    return;
-  }
-
   const duplicatePending = store.approvals.find(
     (a) => a.student_code === cleanCode && a.section_id === secId && a.status === 'PENDING',
   );
@@ -528,10 +487,6 @@ app.post('/api/approvals', (req, res) => {
 // Admin Approvals & Receipts
 app.post('/api/approvals/:id/approve', (req, res) => {
   const approvalId = Number(req.params.id);
-  if (!Number.isFinite(approvalId)) {
-    res.status(400).json({ ok: false, error: 'رقم الطلب غير صالح.' });
-    return;
-  }
   const result = approveAndExecuteSafe(approvalId);
   if (!result.ok) {
     res.status(400).json(result);
@@ -542,10 +497,6 @@ app.post('/api/approvals/:id/approve', (req, res) => {
 
 app.post('/api/approvals/:id/reject', (req, res) => {
   const approvalId = Number(req.params.id);
-  if (!Number.isFinite(approvalId)) {
-    res.status(400).json({ ok: false, error: 'رقم الطلب غير صالح.' });
-    return;
-  }
   const appr = store.approvals.find((a) => a.approval_id === approvalId);
   if (!appr) {
     res.status(404).json({ ok: false, error: 'طلب الموافقة غير موجود.' });
@@ -558,10 +509,6 @@ app.post('/api/approvals/:id/reject', (req, res) => {
 
 app.delete('/api/approvals/:id', (req, res) => {
   const approvalId = Number(req.params.id);
-  if (!Number.isFinite(approvalId)) {
-    res.status(400).json({ ok: false, error: 'رقم الطلب غير صالح.' });
-    return;
-  }
   const idx = store.approvals.findIndex((a) => a.approval_id === approvalId);
   if (idx === -1) {
     res.status(404).json({ ok: false, error: 'الطلب غير موجود.' });
@@ -574,10 +521,6 @@ app.delete('/api/approvals/:id', (req, res) => {
 
 app.delete('/api/enrollments/:id', (req, res) => {
   const enrollmentId = Number(req.params.id);
-  if (!Number.isFinite(enrollmentId)) {
-    res.status(400).json({ ok: false, error: 'رقم التسجيل غير صالح.' });
-    return;
-  }
   const idx = store.enrollments.findIndex((e) => e.enrollment_id === enrollmentId);
   if (idx === -1) {
     res.status(404).json({ ok: false, error: 'التسجيل غير موجود.' });
@@ -599,10 +542,6 @@ app.delete('/api/enrollments/:id', (req, res) => {
 
 app.get('/api/receipts/:enrollmentId/pdf', async (req, res) => {
   const enrollmentId = Number(req.params.enrollmentId);
-  if (!Number.isFinite(enrollmentId)) {
-    res.status(400).json({ error: 'رقم التسجيل غير صالح.' });
-    return;
-  }
   const enrollment = store.enrollments.find((e) => e.enrollment_id === enrollmentId);
   if (!enrollment) {
     res.status(404).json({ error: 'الإيصال غير موجود.' });
@@ -660,7 +599,7 @@ async function startServer() {
   } else {
     const distDir = path.join(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

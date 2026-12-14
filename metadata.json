@@ -1,0 +1,8 @@
+{
+  "name": "Remix acadex-mvp.-main",
+  "description": "Imported from GitHub: maysaalqysy-cloud/acadex-mvp.-main",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
